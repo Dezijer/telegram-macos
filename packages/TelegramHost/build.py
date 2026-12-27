@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import errno
 import json
 import os
 import platform
@@ -9,8 +10,9 @@ import shutil
 import string
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import cache
 from pathlib import Path
 
@@ -237,7 +239,48 @@ def check_helpers(ready):
         sys.exit(f"--only-app needs the helpers of the same sources, and these are missing or older: {', '.join(missing)}. {first} build.py once without it")
 
 
+@contextmanager
+def helper_cache_lock(ready):
+    # Keep the lock outside the cache directories that a builder replaces.
+    lock = ready.with_name(ready.name + ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+            waiting = False
+            while True:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    if not waiting:
+                        print(f"Waiting for the helper cache in {ready}", flush=True)
+                        waiting = True
+                    time.sleep(0.1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(f"Waiting for the helper cache in {ready}", flush=True)
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+
+
 def build_helpers(output, jobs, ready=PACKAGE / ".build/helpers"):
+    with helper_cache_lock(ready):
+        build_helpers_locked(output, jobs, ready)
+
+
+def build_helpers_locked(output, jobs, ready):
     for script, name, sources, inside in HELPER_LIBRARIES:
         rust_library(script, name, sources, inside=inside)
     build_ffmpeg(jobs)
@@ -446,6 +489,11 @@ def main():
     if SYSTEM != "Darwin" and not GRAMMARS.is_file():
         sys.exit(f"{GRAMMARS.name} colours the code in messages and is missing: git submodule update --init submodules/libprisma")
     engine, scratch = options.engine.resolve(), options.scratch.resolve()
+    with helper_cache_lock(scratch / "helpers") if options.only_app and SYSTEM != "Darwin" else nullcontext():
+        build_client(options, engine, scratch)
+
+
+def build_client(options, engine, scratch):
     helpers, last = scratch / "helpers", scratch / "last-build.json"
     if not options.test:
         before = inputs(options, engine, scratch)

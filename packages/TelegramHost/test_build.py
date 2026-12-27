@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from threading import Barrier
@@ -34,6 +35,113 @@ PACKAGES = {
     "Screens": package("Screens", [("Screens", [], [])], ["Screens"]),
 }
 MANIFESTS = {"Photos": 'let media = projects + "films/build/x64"; let portable = Context.environment["PORTABLE"]'}
+
+
+def concurrent_helpers(scene, role):
+    scene = Path(scene)
+    ready, products = scene / "scratch/helpers", scene / "products"
+    output = scene / role
+
+    def run(*command, **_):
+        assert command[:2] == ("swift", "build")
+        (scene / f"{role}-build").touch()
+        wait_for(scene / "release")
+
+    def announce(*args, **kwargs):
+        if args and str(args[0]).startswith("Waiting for the helper cache"):
+            (scene / f"{role}-waiting").touch()
+        print(*args, **kwargs)
+
+    with patch.multiple(build, HELPERS={"Fixture": ["Service"]}, HELPER_LIBRARIES=[], SYSTEM="Linux", PROGRAM=str,
+                        GRAMMARS=scene / "grammars.dat", build_ffmpeg=lambda *_: None,
+                        fingerprints=lambda *_: {("Fixture", "Service"): "same-sources"},
+                        products=lambda *_, **__: products, forget_older=lambda *_: None, run=run), patch.object(build, "print", announce, create=True):
+        build.build_helpers(output, 1, ready)
+
+
+def wait_for(*paths):
+    deadline = time.monotonic() + 10
+    while not any(path.exists() for path in paths):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(paths)
+        time.sleep(0.01)
+
+
+class HelperCacheLockTests(unittest.TestCase):
+    def test_two_processes_publish_the_same_cache_only_once(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            scene = Path(scratch)
+            for name in ("first", "second", "products"):
+                (scene / name).mkdir()
+            (scene / "products/Service").write_bytes(b"helper fixture")
+            (scene / "grammars.dat").write_bytes(b"grammar fixture")
+            command = [sys.executable, "-B", "-c", "import sys; from test_build import concurrent_helpers; concurrent_helpers(*sys.argv[1:])", str(scene)]
+            processes = []
+
+            def start(name):
+                process = subprocess.Popen([*command, name], cwd=Path(__file__).parent, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                processes.append(process)
+                return process
+
+            try:
+                first = start("first")
+                wait_for(scene / "first-build")
+                second = start("second")
+                # The second process has either started compiling (old behavior)
+                # or reached the lock while the first transaction is unfinished.
+                wait_for(scene / "second-build", scene / "second-waiting")
+                (scene / "release").touch()
+                for process in (first, second):
+                    log, _ = process.communicate(timeout=10)
+                    self.assertEqual(process.returncode, 0, log)
+                self.assertFalse((scene / "second-build").exists(), "the second process should use the published helper")
+                self.assertIn("Waiting for the helper cache", log)
+                for name in ("first", "second"):
+                    self.assertEqual((scene / name / "Service").read_bytes(), b"helper fixture")
+                self.assertEqual(stamp.saved(scene / "scratch/helpers/Service"), ["same-sources"])
+            finally:
+                (scene / "release").touch()
+                for process in processes:
+                    if process.poll() is None:
+                        process.kill()
+                    process.communicate()
+
+
+    def test_a_failed_transaction_releases_its_lock_and_other_caches_are_independent(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            ready = Path(scratch) / "helpers"
+            command = [sys.executable, "-B", "-c", """import sys
+from pathlib import Path
+from build import helper_cache_lock
+with helper_cache_lock(Path(sys.argv[1])):
+    print("acquired")"""]
+
+            def acquired(path):
+                result = subprocess.run([*command, str(path)], cwd=Path(__file__).parent, capture_output=True, text=True, timeout=5, check=True)
+                self.assertEqual(result.stdout.strip(), "acquired")
+
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                with build.helper_cache_lock(ready):
+                    acquired(Path(scratch) / "other helpers")
+                    raise RuntimeError("interrupted")
+            acquired(ready)
+
+    def test_windows_lock_waits_on_contention_and_unlocks_after_use(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            ready = Path(scratch) / "helpers"
+            native = Mock(LK_NBLCK=2, LK_UNLCK=0)
+            native.locking.side_effect = [OSError(build.errno.EACCES, "locked"), None, None]
+            with patch.object(build.os, "name", "nt"), patch.dict(sys.modules, {"msvcrt": native}), patch.object(build.time, "sleep") as sleep:
+                with build.helper_cache_lock(ready):
+                    self.assertEqual(native.locking.call_count, 2)
+                self.assertEqual([call.args[1:] for call in native.locking.call_args_list], [(2, 1), (2, 1), (0, 1)])
+                sleep.assert_called_once()
+                native.locking.reset_mock()
+                native.locking.side_effect = OSError(build.errno.EIO, "bad file")
+                with self.assertRaisesRegex(OSError, "bad file"):
+                    with build.helper_cache_lock(ready):
+                        self.fail("an unexpected lock error must not be swallowed")
+                self.assertEqual(native.locking.call_count, 1)
 
 
 class BuildTests(unittest.TestCase):
@@ -247,6 +355,35 @@ class BuildTests(unittest.TestCase):
             self.check()
 
     @patch.dict(os.environ)
+    def test_only_app_holds_the_helper_lock_from_validation_to_placement(self):
+        events = []
+
+        @contextlib.contextmanager
+        def lock(ready):
+            self.assertEqual(ready, self.ready)
+            events.append("lock")
+            try:
+                yield
+            finally:
+                events.append("unlock")
+
+        def step(name):
+            def call(*_, **__):
+                self.assertEqual(events[0], "lock")
+                self.assertNotIn("unlock", events)
+                events.append(name)
+            return call
+
+        arguments = ["build.py", "--only-app", "--unchecked", "--engine", str(self.root / "engine"), "--scratch", str(self.ready.parent)]
+        with patch.object(sys, "argv", arguments), patch.multiple(build, helper_cache_lock=lock, check_helpers=step("check"),
+                place_helpers=step("place"), build_app=step("app"), run=lambda *_, **__: None,
+                inputs=lambda *_: "inputs", call_engine=lambda *_, **__: self.root / "calls/lib",
+                app_information=lambda *_: {"SOURCE": "DEBUG"}, products=lambda *_, **__: self.output,
+                copy_data=lambda *_, **__: None, files=lambda *_: [], build_webkit=lambda *_, **__: None,
+                copy_plane=lambda *_: None), patch.object(build.unchanged, "finish"), contextlib.redirect_stdout(io.StringIO()):
+            build.main()
+        self.assertEqual(events, ["lock", "check", "app", "place", "unlock"])
+
     def test_only_app_rejects_helpers_if_the_call_engine_changed_during_the_build(self):
         calls = self.root / "core-xprojects/calls/build"
         active = calls / build.architecture()
