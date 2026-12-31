@@ -21,6 +21,63 @@ final class GIFLoopClockTests: XCTestCase {
         }
     }
 
+    func testDuplicateInstallKeepsTheOriginalTimerAndCleanup() {
+        let clock = GIFLoopClock(duration: 1)
+        var calls: [String] = []
+        XCTAssertTrue(clock.install(
+            attach: { calls.append("attach"); return true },
+            arm: { calls.append("arm"); return true },
+            remove: { calls.append("remove") }
+        ))
+        // An existing timer owns the registration until it is stopped.
+        func installAgain() -> Bool {
+            clock.install(
+                attach: { calls.append("duplicate attach"); return true },
+                arm: { calls.append("duplicate arm"); return true },
+                remove: { calls.append("duplicate remove") }
+            )
+        }
+        XCTAssertFalse(installAgain())
+        XCTAssertEqual(calls, ["attach", "arm"])
+        clock.finishDecoding()
+        XCTAssertFalse(clock.readyToLoop)
+        clock.timerFired()
+        XCTAssertTrue(clock.readyToLoop)
+        XCTAssertFalse(installAgain())
+        clock.stop()
+        clock.stop()
+        XCTAssertFalse(installAgain())
+        XCTAssertEqual(calls, ["attach", "arm", "remove"])
+    }
+
+    func testFailedDeadlineCanRetryAndEachTimerIsRemovedOnce() {
+        let clock = GIFLoopClock(duration: 1)
+        var calls: [String] = []
+        XCTAssertFalse(clock.install(
+            attach: { calls.append("first attach"); return true },
+            arm: { calls.append("first arm"); return false },
+            remove: { calls.append("first remove") }
+        ))
+        XCTAssertEqual(calls, ["first attach", "first arm", "first remove"])
+        XCTAssertTrue(clock.needsTimer)
+        clock.finishDecoding()
+        clock.timerFired()
+        XCTAssertFalse(clock.readyToLoop)
+
+        XCTAssertTrue(clock.install(
+            attach: { calls.append("retry attach"); return true },
+            arm: { calls.append("retry arm"); return true },
+            remove: { calls.append("retry remove") }
+        ))
+        XCTAssertFalse(clock.needsTimer)
+        XCTAssertFalse(clock.readyToLoop)
+        clock.timerFired()
+        XCTAssertTrue(clock.readyToLoop)
+        clock.stop()
+        clock.stop()
+        XCTAssertEqual(calls, ["first attach", "first arm", "first remove", "retry attach", "retry arm", "retry remove"])
+    }
+
     func testFailedAttachmentNeverArmsOrRemovesAndUsesMediaPosition() {
         let clock = GIFLoopClock(duration: 1)
         XCTAssertFalse(clock.install(attach: { false }, arm: { XCTFail(); return true }, remove: { XCTFail() }))
