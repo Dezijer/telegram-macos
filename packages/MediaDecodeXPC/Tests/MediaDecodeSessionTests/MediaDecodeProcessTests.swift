@@ -97,6 +97,38 @@ final class MediaDecodeProcessTests: MediaDecodeHelperTestCase {
         stream.close()
     }
 
+    func testPresentedSampleSurvivesHelperLossAndStreamClose() throws {
+        let backend = WatchedBackend(), service = Platform.headless(isolatedHelpers: backend).isolatedService(.mediaDecode)
+        let stream = try open(Self.film, in: MediaDecodeClient { service })
+        defer { stream.close() }
+        weak var lease: AnyObject?
+        var shown: MediaDecodeSampleBuffer?
+        do {
+            let first = try XCTUnwrap(picture(stream)), pixels = try XCTUnwrap(first.pixels.native)
+            lease = pixels.lease
+            XCTAssertNotNil(lease)
+            shown = try XCTUnwrap(first.displaySample(pixelBuffer: pixels, offset: .zero))
+            guard case let .video(presented) = try XCTUnwrap(shown).content else { return XCTFail("no presented picture") }
+            XCTAssertTrue(presented === pixels)
+        }
+        let reference = MediaDecodeSessionTests.pictures[0]
+        func checkShown() throws {
+            guard case let .video(presented) = try XCTUnwrap(shown).content else { return XCTFail("no presented picture") }
+            XCTAssertEqual(presented.bytes, reference.luma + reference.chroma)
+            XCTAssertNotNil(lease)
+        }
+        try checkShown()
+        XCTAssertTrue(HelperProcesses.end(try XCTUnwrap(backend.helpers.last)))
+        check(try picture(stream), 1)
+        XCTAssertEqual(Set(backend.helpers).count, 2)
+        try checkShown()
+        stream.close()
+        XCTAssertThrowsError(try picture(stream)) { XCTAssertEqual($0 as? MediaDecodeError, .closed) }
+        try checkShown()
+        shown = nil
+        XCTAssertNil(lease)
+    }
+
     func testAFilmWaitsWhileTheAppHoldsAllItsPictures() throws {
         let stream = try open(Self.film, in: client())
         var held: [MediaDecodeVideoFrame?] = []
