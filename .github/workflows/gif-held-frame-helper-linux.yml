@@ -1,0 +1,100 @@
+name: GIF held-frame helper regression (Linux)
+
+on:
+  push:
+    branches: [ci/gif-helper-held-frame-c68defef]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gif-helper-held-frame-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  actual-helper:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, same as repository CI
+        with:
+          persist-credentials: false
+
+      - name: Official pinned source dependencies
+        timeout-minutes: 5
+        run: |
+          mkdir -p qa-logs
+          {
+            git rev-parse HEAD
+            git -c url."https://github.com/".insteadOf="git@github.com:" submodule update --init --depth 1 -- packages/Loom
+            test "$(git -C packages/Loom rev-parse HEAD)" = 6458d6b3449344ccd35268f26c08156e1bf02de0
+            # INSTALL.md and core-xprojects/calls/README.md document this public mirror.
+            git clone --depth 1 --filter=blob:none --sparse --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+            git -C submodules/telegram-ios fetch --depth 1 origin f60d4c2546c93fd5fd5e303bdcbb4e7c66a5f61a
+            git -C submodules/telegram-ios checkout --detach f60d4c2546c93fd5fd5e303bdcbb4e7c66a5f61a
+            git -C submodules/telegram-ios sparse-checkout set submodules/ffmpeg third-party/opus
+            test "$(git -C submodules/telegram-ios rev-parse HEAD)" = f60d4c2546c93fd5fd5e303bdcbb4e7c66a5f61a
+            test "$(cat submodules/telegram-ios/submodules/ffmpeg/Sources/FFMpeg/ffmpeg-8.1.4/RELEASE)" = 8.1.4
+            echo "6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1  submodules/telegram-ios/third-party/opus/opus-1.6.1.tar.gz" | sha256sum -c -
+            df -h .
+          } 2>&1 | tee qa-logs/sources.log
+
+      - name: Build tools and Swift 6.4.4
+        timeout-minutes: 8
+        run: |
+          {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18 make meson nasm ninja-build perl zlib1g-dev
+            mkdir -p "$RUNNER_TEMP/swift-6.4.4"
+            curl -fL --retry 3 https://download.swift.org/swift-6.4.4-release/ubuntu2404/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE-ubuntu24.04.tar.gz | tar xz -C "$RUNNER_TEMP/swift-6.4.4" --strip-components=1 --exclude='*/usr/bin/lldb*' --exclude='*/usr/lib/swift_static/*' --exclude='*/usr/lib/swift/embedded/*' --exclude='*/usr/lib/liblldb*' --exclude='*/usr/share/doc/*'
+            "$RUNNER_TEMP/swift-6.4.4/usr/bin/swift" --version | grep -F 'Swift version 6.4.4'
+            echo "$RUNNER_TEMP/swift-6.4.4/usr/bin" >> "$GITHUB_PATH"
+            clang-18 --version
+            rustup toolchain install 1.96.1 --profile minimal
+          } 2>&1 | tee qa-logs/tools.log
+
+      - name: Build the official FFmpeg
+        timeout-minutes: 8
+        run: |
+          {
+            python3 -B core-xprojects/calls/calls.py core-xprojects/ffmpeg/build --ffmpeg --jobs 4
+            (cd core-xprojects/ffmpeg/build/x64/lib && sha256sum -c ../SHA256SUMS)
+          } 2>&1 | tee qa-logs/ffmpeg.log
+
+      - name: Build the exact Rust application library
+        timeout-minutes: 15
+        env:
+          RUSTUP_TOOLCHAIN: 1.96.1
+          CARGO_BUILD_JOBS: 4
+        run: |
+          {
+            rustc --version
+            cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path rust/app/Cargo.toml
+            bash rust/app/build.sh
+            sha256sum rust/app/build/libloom_bridge.a
+            df -h .
+          } 2>&1 | tee qa-logs/rust.log
+
+      - name: Run real helper prewarm, existing baseline, and held-frame regression
+        timeout-minutes: 12
+        run: |
+          {
+            swift --version
+            swift package --manifest-cache none --package-path packages/MediaDecodeXPC dump-package > qa-logs/media-decode-manifest.json
+            # Native runner links the project's original static FFmpeg into an executable.
+            # The default Swift Build shared-object runner rejects FFmpeg assembly relocations.
+            swift test --build-system native --manifest-cache none --package-path packages/MediaDecodeXPC -j 4 --filter 'MediaDecodeProcessTests.*(BothHelpersAnswerTheClientOfTheApp|GoesOnWhereItStoppedAfterItsHelperIsKilled|WaitsWhileTheAppHoldsAllItsPictures|PresentedSampleSurvivesHelperLossAndStreamClose)'
+          } 2>&1 | tee qa-logs/helper-tests.log
+
+      - name: Preserve all test logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gif-held-frame-helper-logs
+          path: qa-logs/
+          retention-days: 7
+          if-no-files-found: warn
